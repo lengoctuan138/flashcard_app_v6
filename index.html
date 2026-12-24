@@ -2961,15 +2961,15 @@ const idb = async (mode, fn) => {
 const STYLE = { 'zh-TW': 'Taiwanese Mandarin, slow and clear, like a language teacher', 'zh-CN': 'Standard Mandarin, slow and clear, like a language teacher', 'en-US': 'clear American English, a little slow', 'vi-VN': 'natural, clear Vietnamese' };
 const keyOf = (text, lang) => [pref('voice', 'Erinome'), lang, text].join('|');
 
-async function requestAudio(text, lang) {
+async function requestAudio(text, lang, style = STYLE[lang], wait = 25000) {
   let last;
   for (const model of ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']) {
-    const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 25000);
+    const stop = new AbortController(), timer = setTimeout(() => stop.abort(), wait);
     try {
       const res = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
         method: 'POST', signal: stop.signal,
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': $('key').value.trim() },
-        body: JSON.stringify({ model, input: [{ type: 'user_input', content: [{ type: 'text', text, annotations: [{ type: 'speech_metadata', style: STYLE[lang] }] }] }], response_format: { type: 'audio' }, generation_config: { speech_config: [{ voice: pref('voice', 'Erinome') }] } }),
+        body: JSON.stringify({ model, input: [{ type: 'user_input', content: [{ type: 'text', text, annotations: [{ type: 'speech_metadata', style }] }] }], response_format: { type: 'audio' }, generation_config: { speech_config: [{ voice: pref('voice', 'Erinome') }] } }),
       });
       const data = await res.json();
       if (!res.ok) throw Object.assign(new Error(data.error?.message || res.status), { status: res.status });
@@ -3077,6 +3077,75 @@ loadBtn.onclick = async () => {
   loading = false;
   loadBtn.textContent = '⬇ Tải giọng đọc cho bộ này';
   showToast(i === list.length ? 'Đã tải xong giọng đọc.' : `Đã tải ${i}/${list.length}. ${why}`);
+};
+
+// ----- Thử gộp 20 từ một lượt rồi tự cắt -----
+// Trả về đúng n đoạn [đầu, cuối] (tính theo mẫu), hoặc null nếu số đoạn không khớp
+function splitBySilence(x, rate, n) {
+  const step = Math.round(rate / 100), loud = [];
+  let peak = 0;
+  for (let i = 0; i < x.length; i += step) {
+    let m = 0;
+    for (let j = i; j < i + step && j < x.length; j++) m = Math.max(m, Math.abs(x[j]));
+    loud.push(m); peak = Math.max(peak, m);
+  }
+  const parts = [];
+  let start = -1, last = -1;
+  loud.forEach((v, i) => {
+    if (v < peak * 0.03) return;
+    if (start >= 0 && i - last > 90) { parts.push([start, last]); start = -1; } // lặng hơn 0,9 giây
+    if (start < 0) start = i;
+    last = i;
+  });
+  if (start >= 0) parts.push([start, last]);
+  const good = parts.filter(([a, b]) => b - a >= 15); // bỏ tiếng lách tách
+  if (good.length !== n) return null;
+  return good.map(([a, b]) => [Math.max(0, (a - 12) * step), Math.min(x.length, (b + 20) * step)]);
+}
+function wavBlob(x, rate) {
+  const v = new DataView(new ArrayBuffer(44 + x.length * 2));
+  const str = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  str(0, 'RIFF'); v.setUint32(4, 36 + x.length * 2, true); str(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, 'data'); v.setUint32(40, x.length * 2, true);
+  x.forEach((s, i) => v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, s)) * 32767, true));
+  return new Blob([v], { type: 'audio/wav' });
+}
+async function decodePcm(blob) {
+  let buf = await blob.arrayBuffer();
+  if (/l16|pcm/i.test(blob.type)) { // dữ liệu thô 16-bit, chưa có phần đầu WAV
+    const rate = Number(/rate=(\d+)/.exec(blob.type)?.[1] || 24000);
+    return { x: Float32Array.from(new Int16Array(buf, 0, buf.byteLength >> 1), (s) => s / 32768), rate };
+  }
+  const audio = await new OfflineAudioContext(1, 1, 24000).decodeAudioData(buf);
+  return { x: audio.getChannelData(0), rate: audio.sampleRate };
+}
+const testBtn = el('<button type="button" class="box text-center text-sm">🧪 Thử gộp 20 từ</button>');
+bar.append(testBtn);
+testBtn.hidden = inClaude;
+testBtn.onclick = async () => {
+  if (!$('key').value.trim()) return showToast('Hãy nhập key trong Cài đặt.');
+  const lang = LANGS[curLang].voice, words = [...new Set(ALL_CARDS.map((c) => c.hanzi))].slice(0, 20);
+  testBtn.disabled = true; testBtn.textContent = 'Đang tạo, chờ khoảng 1-2 phút…';
+  try {
+    const style = STYLE[lang] + '. Read every line exactly once, in order. After each line stay completely silent for two seconds. No numbering, no extra words.';
+    const { x, rate } = await decodePcm(await requestAudio(words.join('\n\n'), lang, style, 120000));
+    const parts = splitBySilence(x, rate, words.length);
+    if (!parts) return showToast('Số đoạn cắt không khớp, chưa lưu gì. Hãy thử lại.');
+    const clips = parts.map(([a, b]) => wavBlob(x.subarray(a, b), rate));
+    const panel = el('<div style="position:fixed;inset:0;z-index:100;background:#fff;color:#0f172a;overflow:auto;padding:16px"><b>Bấm từng từ để nghe, xem có đúng từ không</b><div></div></div>');
+    const add = (label, fn) => { const b = document.createElement('button'); b.type = 'button'; b.className = 'box text-left'; b.style.marginTop = '8px'; b.textContent = label; b.onclick = fn; panel.lastElementChild.append(b); };
+    words.forEach((w, i) => add(`${i + 1}. ▶ ${w}`, () => { stopAudio(); URL.revokeObjectURL(player2.src); player2.src = URL.createObjectURL(clips[i]); player2.play(); }));
+    add('✅ Đúng hết, lưu lại', async () => {
+      for (let i = 0; i < words.length; i++) { const k = keyOf(words[i], lang); memory.set(k, clips[i]); await idb('readwrite', (st) => st.put(clips[i], k)); }
+      panel.remove(); showToast('Đã lưu giọng đọc 20 từ.');
+    });
+    add('❌ Có từ sai, bỏ', () => { stopAudio(); panel.remove(); });
+    document.body.append(panel);
+  } catch (e) {
+    showToast(e.status === 429 ? 'Hết lượt, hãy thử lại sau.' : 'Lỗi: ' + e.message);
+  } finally { testBtn.disabled = false; testBtn.textContent = '🧪 Thử gộp 20 từ'; }
 };
 </script>
 </body>
